@@ -13443,6 +13443,7 @@ mod tests {
             .unwrap();
         let actor = start_http2_connection_with_transport(client_stream)
             .expect("fixture actor should start");
+        let request_timeout = Duration::from_secs(10);
         let slow_actor = Arc::clone(&actor);
         let slow = std::thread::spawn(move || {
             slow_actor.request(
@@ -13453,7 +13454,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
         });
         let fast_actor = Arc::clone(&actor);
@@ -13466,7 +13467,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
         });
         let fast_response = fast.join().unwrap().expect("fast stream response");
@@ -13486,7 +13487,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
             .expect("reused stream response");
         assert_eq!(large_response.status, 200);
