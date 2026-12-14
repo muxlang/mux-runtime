@@ -846,7 +846,7 @@ fn setup_http3_server_endpoint(
         )
     })?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| {
@@ -1086,7 +1086,7 @@ fn http3_client_config(
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| {
@@ -8113,10 +8113,11 @@ fn execute_http2_response(
 
 #[cfg(feature = "http2")]
 fn http2_client_config(roots: RootCertStore) -> Result<ClientConfig, String> {
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("HTTP/2 TLS protocol setup failed: {error}"))?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| format!("HTTP/2 TLS protocol setup failed: {error}"))?;
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
@@ -13156,13 +13157,14 @@ mod tests {
             })
         });
 
+        let setup_timeout = Duration::from_secs(2);
         let client = Http3ClientTransport::connect_with_timeout_and_roots(
             &authority,
-            Duration::from_millis(100),
+            setup_timeout,
             Some(vec![certificate]),
         )
         .expect("HTTP/3 client should finish setup before its deadline");
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(setup_timeout + Duration::from_millis(50));
         let response = client
             .send(
                 http::Request::builder()

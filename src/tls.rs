@@ -1178,12 +1178,13 @@ mod tests {
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         let socket = TcpStream::connect(address).map_err(|error| error.to_string())?;
         let (_peer, _) = listener.accept().map_err(|error| error.to_string())?;
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-                .map_err(|error| format!("client protocol setup failed: {error}"))?
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|error| format!("client protocol setup failed: {error}"))?
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
         let name = ServerName::try_from("localhost".to_string())
             .map_err(|error| format!("server name setup failed: {error}"))?;
         let connection = ClientConnection::new(Arc::new(config), name)

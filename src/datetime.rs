@@ -1,6 +1,10 @@
 use crate::refcount::mux_rc_alloc;
 use crate::Value;
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, SecondsFormat, Timelike, Utc};
+use jiff::{
+    fmt::strtime,
+    tz::{Offset, TimeZone},
+    Timestamp, Zoned,
+};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::thread;
@@ -62,8 +66,164 @@ pub extern "C" fn mux_datetime_now_nanos() -> *mut Value {
     }
 }
 
-fn timestamp_to_datetime(timestamp: i64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(timestamp, 0)
+fn timestamp_to_datetime(timestamp: i64) -> Option<Zoned> {
+    Timestamp::from_second(timestamp)
+        .ok()
+        .map(|value| value.to_zoned(TimeZone::UTC))
+}
+
+pub(crate) fn parse_rfc3339(input: &str) -> Result<Timestamp, String> {
+    let invalid = || {
+        "expected a timestamp with seconds, an optional decimal fraction, and a minute-precision UTC offset".to_string()
+    };
+    let Some((date, time)) = input.split_once(['T', 't', ' ']) else {
+        return Err(invalid());
+    };
+    let Some((year_month, day)) = date.rsplit_once('-') else {
+        return Err(invalid());
+    };
+    let Some((year, month)) = year_month.rsplit_once('-') else {
+        return Err(invalid());
+    };
+    let valid_year = match year.as_bytes() {
+        [b'+' | b'-', digits @ ..] => digits.len() == 6 && digits.iter().all(u8::is_ascii_digit),
+        digits => digits.len() == 4 && digits.iter().all(u8::is_ascii_digit),
+    };
+    if !valid_year
+        || month.len() != 2
+        || day.len() != 2
+        || !month
+            .bytes()
+            .chain(day.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let [h1, h2, b':', m1, m2, b':', s1, s2, suffix @ ..] = time.as_bytes() else {
+        return Err(invalid());
+    };
+    if ![h1, h2, m1, m2, s1, s2]
+        .iter()
+        .all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    if (*s1, *s2) == (b'6', b'0') {
+        return Err("leap seconds are not supported".to_string());
+    }
+    let offset = match suffix {
+        [b'.', rest @ ..] => {
+            let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if digits == 0 {
+                return Err(invalid());
+            }
+            rest.get(digits..).ok_or_else(invalid)?
+        }
+        rest => rest,
+    };
+    let valid_offset = match offset {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            [h1, h2, m1, m2].iter().all(|byte| byte.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !valid_offset {
+        return Err(invalid());
+    }
+    input
+        .parse::<Timestamp>()
+        .map_err(|error| error.to_string())
+}
+
+fn strftime_pattern(pattern: &str, precision: Option<usize>) -> String {
+    let mut expanded = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            expanded.push(ch);
+            continue;
+        }
+        expanded.push('%');
+        match chars.next() {
+            Some('+') => {
+                expanded.push_str("Y-%m-%dT%H:%M:%S");
+                match precision {
+                    Some(0) => {}
+                    Some(digits) => expanded.push_str(&format!("%.{digits}f")),
+                    None => expanded.push_str("%.f"),
+                }
+                expanded.push_str("%:z");
+            }
+            Some('f') if precision.is_some() => expanded.push_str("9f"),
+            Some('.') if chars.peek() == Some(&'f') && precision.is_some() => {
+                chars.next();
+                match precision {
+                    Some(0) => {
+                        expanded.pop();
+                    }
+                    Some(digits) => expanded.push_str(&format!(".{digits}f")),
+                    None => {}
+                }
+            }
+            Some(ch) => expanded.push(ch),
+            None => {}
+        }
+    }
+    expanded
+}
+
+pub(crate) fn format_pattern(
+    pattern: &str,
+    value: impl Into<strtime::BrokenDownTime>,
+) -> Result<String, String> {
+    let value = value.into();
+    let precision = fractional_precision(value.subsec_nanosecond().unwrap_or(0));
+    strtime::format(strftime_pattern(pattern, Some(precision)), value)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn parse_pattern(input: &str, pattern: &str) -> Result<Timestamp, String> {
+    if pattern == "%+" {
+        return parse_rfc3339(input);
+    }
+    let mut parsed = strtime::parse(strftime_pattern(pattern, None), input)
+        .map_err(|error| error.to_string())?;
+    if parsed.second() == Some(60) {
+        return Err("leap seconds are not supported".to_string());
+    }
+    if parsed.offset().is_none() {
+        parsed.set_offset(Some(Offset::UTC));
+    }
+    parsed.to_timestamp().map_err(|error| error.to_string())
+}
+
+pub(crate) fn timestamp_seconds(value: Timestamp) -> i64 {
+    value.as_nanosecond().div_euclid(1_000_000_000) as i64
+}
+
+pub(crate) fn fractional_precision(nanos: i32) -> usize {
+    if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    }
+}
+
+pub(crate) fn format_timestamp(value: Timestamp, offset: Offset) -> String {
+    let precision = fractional_precision(value.subsec_nanosecond());
+    if offset.is_zero() {
+        format!("{value:.precision$}")
+    } else {
+        format!(
+            "{value:.precision$}",
+            value = value.display_with_offset(offset)
+        )
+    }
 }
 
 fn read_pattern(pattern: *const c_char) -> Result<String, String> {
@@ -77,7 +237,7 @@ fn read_pattern(pattern: *const c_char) -> Result<String, String> {
         .map_err(|_| "Format pattern must be valid UTF-8".to_string())
 }
 
-fn datetime_field(timestamp: i64, get_field: impl FnOnce(&DateTime<Utc>) -> i64) -> *mut Value {
+fn datetime_field(timestamp: i64, get_field: impl FnOnce(&Zoned) -> i64) -> *mut Value {
     match timestamp_to_datetime(timestamp) {
         Some(dt) => dt_ok(Value::Int(get_field(&dt))),
         None => dt_err(format!("Invalid timestamp: {timestamp}")),
@@ -117,7 +277,7 @@ pub extern "C" fn mux_datetime_second(timestamp: i64) -> *mut Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_weekday(timestamp: i64) -> *mut Value {
     datetime_field(timestamp, |dt| {
-        i64::from(dt.weekday().num_days_from_sunday())
+        i64::from(dt.weekday().to_sunday_zero_offset())
     })
 }
 
@@ -135,10 +295,10 @@ pub unsafe extern "C" fn mux_datetime_format(timestamp: i64, pattern: *const c_c
     };
 
     match timestamp_to_datetime(timestamp) {
-        Some(dt) => {
-            let formatted = dt.format(&pattern).to_string();
-            dt_ok(Value::String(formatted))
-        }
+        Some(dt) => match format_pattern(&pattern, &dt) {
+            Ok(formatted) => dt_ok(Value::String(formatted)),
+            Err(error) => dt_err(format!("Invalid datetime format: {error}")),
+        },
         None => dt_err(format!("Invalid timestamp: {timestamp}")),
     }
 }
@@ -161,9 +321,14 @@ pub unsafe extern "C" fn mux_datetime_format_local(
 
     match timestamp_to_datetime(timestamp) {
         Some(dt) => {
-            let local_dt = dt.with_timezone(&Local);
-            let formatted = local_dt.format(&pattern).to_string();
-            dt_ok(Value::String(formatted))
+            let zone = match TimeZone::try_system() {
+                Ok(zone) => zone,
+                Err(error) => return dt_err(format!("Cannot determine local timezone: {error}")),
+            };
+            match format_pattern(&pattern, &dt.timestamp().to_zoned(zone)) {
+                Ok(formatted) => dt_ok(Value::String(formatted)),
+                Err(error) => dt_err(format!("Invalid datetime format: {error}")),
+            }
         }
         None => dt_err(format!("Invalid timestamp: {timestamp}")),
     }
@@ -182,8 +347,8 @@ pub unsafe extern "C" fn mux_datetime_parse_timestamp(input: *const c_char) -> *
     let Ok(text) = std::str::from_utf8(unsafe { CStr::from_ptr(input) }.to_bytes()) else {
         return dt_err("RFC 3339 input must be valid UTF-8".to_string());
     };
-    match DateTime::parse_from_rfc3339(text) {
-        Ok(parsed) => dt_ok(Value::Int(parsed.timestamp())),
+    match parse_rfc3339(text) {
+        Ok(parsed) => dt_ok(Value::Int(timestamp_seconds(parsed))),
         Err(error) => dt_err(format!("Invalid RFC 3339 timestamp: {error}")),
     }
 }
@@ -202,28 +367,16 @@ pub unsafe extern "C" fn mux_datetime_parse_http_date(input: *const c_char) -> *
     let Ok(text) = std::str::from_utf8(unsafe { CStr::from_ptr(input) }.to_bytes()) else {
         return dt_err("HTTP date must be valid UTF-8".to_string());
     };
-    let parsed = DateTime::parse_from_rfc2822(text)
-        .map(|value| value.with_timezone(&Utc))
-        .ok()
-        .or_else(|| {
-            text.split_once(", ").and_then(|(_, rest)| {
-                NaiveDateTime::parse_from_str(rest, "%d-%b-%y %H:%M:%S GMT")
-                    .ok()
-                    .map(|value| DateTime::from_naive_utc_and_offset(value, Utc))
-            })
-        })
-        .or_else(|| {
-            let rest = ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "]
-                .iter()
-                .find_map(|prefix| text.strip_prefix(prefix));
-            rest.and_then(|rest| {
-                NaiveDateTime::parse_from_str(rest, "%b %e %H:%M:%S %Y GMT")
-                    .ok()
-                    .map(|value| DateTime::from_naive_utc_and_offset(value, Utc))
-            })
-        });
+    let parsed = [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ]
+    .into_iter()
+    .find_map(|pattern| parse_pattern(text, pattern).ok());
     match parsed {
-        Some(value) => dt_ok(Value::Int(value.timestamp())),
+        Some(value) => dt_ok(Value::Int(value.as_second())),
         None => dt_err("Invalid HTTP date".to_string()),
     }
 }
@@ -232,9 +385,7 @@ pub unsafe extern "C" fn mux_datetime_parse_http_date(input: *const c_char) -> *
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_format_timestamp(timestamp: i64) -> *mut Value {
     match timestamp_to_datetime(timestamp) {
-        Some(dt) => dt_ok(Value::String(
-            dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        )),
+        Some(dt) => dt_ok(Value::String(format_timestamp(dt.timestamp(), Offset::UTC))),
         None => dt_err(format!("Invalid timestamp: {timestamp}")),
     }
 }
@@ -244,7 +395,7 @@ pub extern "C" fn mux_datetime_format_timestamp(timestamp: i64) -> *mut Value {
 pub extern "C" fn mux_datetime_format_http_date(timestamp: i64) -> *mut Value {
     match timestamp_to_datetime(timestamp) {
         Some(dt) => dt_ok(Value::String(
-            dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            dt.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string(),
         )),
         None => dt_err(format!("Invalid timestamp: {timestamp}")),
     }

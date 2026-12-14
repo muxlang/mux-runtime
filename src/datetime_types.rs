@@ -11,14 +11,13 @@ use crate::object::{
 };
 use crate::refcount::{mux_rc_alloc, mux_rc_dec};
 use crate::{TypeId, Value};
-use chrono::{
-    DateTime as ChronoDateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime,
-    SecondsFormat, Timelike, Utc,
+use jiff::{
+    civil::{Date, Time},
+    tz::{Offset, TimeZone},
+    Timestamp,
 };
 #[cfg(feature = "chrono-tz")]
-use chrono::{LocalResult, Offset, TimeZone};
-#[cfg(feature = "chrono-tz")]
-use chrono_tz::Tz;
+use jiff::{tz::AmbiguousOffset, Zoned};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::{LazyLock, Mutex};
@@ -30,16 +29,16 @@ const NANOS_PER_MICRO: i128 = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DateValue {
-    Date(NaiveDate),
-    Time(NaiveTime),
-    DateTime(ChronoDateTime<Utc>),
+    Date(Date),
+    Time(Time),
+    DateTime(Timestamp),
     #[cfg(feature = "chrono-tz")]
-    ZonedDateTime(ChronoDateTime<Tz>),
+    ZonedDateTime(Zoned),
     #[cfg(feature = "chrono-tz")]
     LocalResolution {
-        zone: Tz,
-        earlier: Option<ChronoDateTime<Tz>>,
-        later: Option<ChronoDateTime<Tz>>,
+        zone: String,
+        earlier: Option<Zoned>,
+        later: Option<Zoned>,
     },
     Instant(i128),
     Duration(i128),
@@ -193,16 +192,15 @@ fn value(value: *const Value, type_id: TypeId, name: &str) -> Result<DateValue, 
 /// packages that need a portable textual interchange (for example SQL).
 pub(crate) unsafe fn sql_datetime_string(value: *const Value) -> Result<String, String> {
     match self::value(value, *DATETIME_TYPE_ID, "DateTime")? {
-        DateValue::DateTime(dt) => Ok(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        DateValue::DateTime(dt) => Ok(crate::datetime::format_timestamp(dt, Offset::UTC)),
         _ => Err("expected DateTime value".to_string()),
     }
 }
 
 /// Parse a canonical RFC 3339 SQL value into a native DateTime value.
 pub(crate) fn sql_datetime_value(text: &str) -> Result<Value, String> {
-    let dt = ChronoDateTime::parse_from_rfc3339(text)
-        .map_err(|error| format!("invalid RFC 3339 datetime: {error}"))?
-        .with_timezone(&Utc);
+    let dt = crate::datetime::parse_rfc3339(text)
+        .map_err(|error| format!("invalid RFC 3339 datetime: {error}"))?;
     let ptr = object(*DATETIME_TYPE_ID, DateValue::DateTime(dt));
     if ptr.is_null() {
         return Err("could not allocate DateTime".to_string());
@@ -289,7 +287,7 @@ fn date_value_cmp(left: &DateValue, right: &DateValue) -> std::cmp::Ordering {
                 earlier: be,
                 later: bl,
             },
-        ) => (az.name(), ae, al).cmp(&(bz.name(), be, bl)),
+        ) => (az, ae, al).cmp(&(bz, be, bl)),
         (DateValue::Instant(a), DateValue::Instant(b))
         | (DateValue::Duration(a), DateValue::Duration(b)) => a.cmp(b),
         (
@@ -322,57 +320,37 @@ fn text(value: *const Value, label: &str) -> Result<String, String> {
     }
 }
 
-fn date_parts(year: i64, month: i64, day: i64) -> Result<NaiveDate, String> {
-    let year = i32::try_from(year).map_err(|_| "date year is out of range")?;
-    let month = u32::try_from(month).map_err(|_| "date month must be between 1 and 12")?;
-    let day = u32::try_from(day).map_err(|_| "date day must be positive")?;
-    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| "invalid calendar date".to_string())
+fn date_parts(year: i64, month: i64, day: i64) -> Result<Date, String> {
+    let year = i16::try_from(year).map_err(|_| "date year is out of range")?;
+    let month = i8::try_from(month).map_err(|_| "date month must be between 1 and 12")?;
+    let day = i8::try_from(day).map_err(|_| "date day must be positive")?;
+    Date::new(year, month, day).map_err(|_| "invalid calendar date".to_string())
 }
 
-fn time_parts(hour: i64, minute: i64, second: i64, nanos: i64) -> Result<NaiveTime, String> {
-    let hour = u32::try_from(hour).map_err(|_| "time hour is out of range")?;
-    let minute = u32::try_from(minute).map_err(|_| "time minute is out of range")?;
-    let second = u32::try_from(second).map_err(|_| "time second is out of range")?;
-    let nanos = u32::try_from(nanos).map_err(|_| "time nanosecond is out of range")?;
-    NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)
-        .ok_or_else(|| "invalid clock time".to_string())
+fn time_parts(hour: i64, minute: i64, second: i64, nanos: i64) -> Result<Time, String> {
+    let hour = i8::try_from(hour).map_err(|_| "time hour is out of range")?;
+    let minute = i8::try_from(minute).map_err(|_| "time minute is out of range")?;
+    let second = i8::try_from(second).map_err(|_| "time second is out of range")?;
+    let nanos = i32::try_from(nanos).map_err(|_| "time nanosecond is out of range")?;
+    Time::new(hour, minute, second, nanos).map_err(|_| "invalid clock time".to_string())
 }
 
-fn unix_nanos(dt: ChronoDateTime<Utc>) -> Result<i128, String> {
-    i128::from(dt.timestamp())
-        .checked_mul(NANOS_PER_SECOND)
-        .and_then(|value| value.checked_add(i128::from(dt.timestamp_subsec_nanos())))
-        .ok_or_else(|| "timestamp exceeds the supported range".to_string())
+fn unix_nanos(dt: Timestamp) -> Result<i128, String> {
+    Ok(dt.as_nanosecond())
 }
 
-fn datetime_from_nanos(nanos: i128) -> Result<ChronoDateTime<Utc>, String> {
-    let seconds = nanos.div_euclid(NANOS_PER_SECOND);
-    let fraction = nanos.rem_euclid(NANOS_PER_SECOND);
-    let seconds = i64::try_from(seconds).map_err(|_| "timestamp exceeds the supported range")?;
-    ChronoDateTime::from_timestamp(seconds, fraction as u32)
-        .ok_or_else(|| "timestamp exceeds the supported range".to_string())
+fn datetime_from_nanos(nanos: i128) -> Result<Timestamp, String> {
+    Timestamp::from_nanosecond(nanos)
+        .map_err(|_| "timestamp exceeds the supported range".to_string())
 }
 
 fn scalar(result_value: Result<i64, String>) -> *mut Value {
     result(result_value.map(Value::Int))
 }
 
-fn date_last_day(year: i32, month: u32) -> u32 {
-    let next = if month == 12 {
-        year.checked_add(1)
-            .and_then(|next_year| NaiveDate::from_ymd_opt(next_year, 1, 1))
-    } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)
-    };
-    next.and_then(|date| date.pred_opt())
-        .map_or(28, |date| date.day())
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_date_new() -> *mut Value {
-    let Some(date) = NaiveDate::from_ymd_opt(1970, 1, 1) else {
-        return std::ptr::null_mut();
-    };
+    let date = jiff::civil::date(1970, 1, 1);
     object(*DATE_TYPE_ID, DateValue::Date(date))
 }
 
@@ -394,7 +372,7 @@ pub unsafe extern "C" fn mux_datetime_date_parse(value: *const Value) -> *mut Va
         Ok(text) => text,
         Err(error) => return err(error),
     };
-    match NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
+    match text.parse::<Date>() {
         Ok(date) => object_result(object(*DATE_TYPE_ID, DateValue::Date(date)), "Date"),
         Err(error) => err(format!("invalid ISO date: {error}")),
     }
@@ -403,9 +381,7 @@ pub unsafe extern "C" fn mux_datetime_date_parse(value: *const Value) -> *mut Va
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_date_to_string(value: *const Value) -> *mut Value {
     match self::value(value, *DATE_TYPE_ID, "Date") {
-        Ok(DateValue::Date(date)) => {
-            mux_rc_alloc(Value::String(date.format("%Y-%m-%d").to_string()))
-        }
+        Ok(DateValue::Date(date)) => mux_rc_alloc(Value::String(date.to_string())),
         _ => mux_rc_alloc(Value::String(String::new())),
     }
 }
@@ -420,7 +396,11 @@ pub unsafe extern "C" fn mux_datetime_date_format(
         Err(error) => return err(error),
     };
     match self::value(value, *DATE_TYPE_ID, "Date") {
-        Ok(DateValue::Date(date)) => result(Ok(Value::String(date.format(&pattern).to_string()))),
+        Ok(DateValue::Date(date)) => result(
+            crate::datetime::format_pattern(&pattern, date)
+                .map(Value::String)
+                .map_err(|error| error.to_string()),
+        ),
         Ok(_) => err("expected Date value"),
         Err(error) => err(error),
     }
@@ -437,25 +417,24 @@ macro_rules! date_field {
         }
     };
 }
-date_field!(mux_datetime_date_year, |date: &NaiveDate| i64::from(
-    date.year()
-));
-date_field!(mux_datetime_date_month, |date: &NaiveDate| i64::from(
+date_field!(mux_datetime_date_year, |date: &Date| i64::from(date.year()));
+date_field!(mux_datetime_date_month, |date: &Date| i64::from(
     date.month()
 ));
-date_field!(mux_datetime_date_day, |date: &NaiveDate| i64::from(
-    date.day()
-));
-date_field!(mux_datetime_date_weekday, |date: &NaiveDate| i64::from(
-    date.weekday().number_from_monday()
+date_field!(mux_datetime_date_day, |date: &Date| i64::from(date.day()));
+date_field!(mux_datetime_date_weekday, |date: &Date| i64::from(
+    date.weekday().to_monday_one_offset()
 ));
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_date_add_days(value: *const Value, days: i64) -> *mut Value {
     match self::value(value, *DATE_TYPE_ID, "Date") {
-        Ok(DateValue::Date(date)) => match date.checked_add_signed(ChronoDuration::days(days)) {
-            Some(next) => object_result(object(*DATE_TYPE_ID, DateValue::Date(next)), "Date"),
-            None => err("date addition exceeds the supported range"),
+        Ok(DateValue::Date(date)) => match jiff::Span::new()
+            .try_days(days)
+            .and_then(|span| date.checked_add(span))
+        {
+            Ok(next) => object_result(object(*DATE_TYPE_ID, DateValue::Date(next)), "Date"),
+            Err(_) => err("date addition exceeds the supported range"),
         },
         Err(error) => err(error),
         _ => err("expected Date value"),
@@ -464,9 +443,7 @@ pub unsafe extern "C" fn mux_datetime_date_add_days(value: *const Value, days: i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_time_new() -> *mut Value {
-    let Some(time) = NaiveTime::from_hms_opt(0, 0, 0) else {
-        return std::ptr::null_mut();
-    };
+    let time = Time::midnight();
     object(*TIME_TYPE_ID, DateValue::Time(time))
 }
 
@@ -489,8 +466,7 @@ pub unsafe extern "C" fn mux_datetime_time_parse(value: *const Value) -> *mut Va
         Ok(text) => text,
         Err(error) => return err(error),
     };
-    let parsed = NaiveTime::parse_from_str(&text, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(&text, "%H:%M:%S"));
+    let parsed = Time::strptime("%H:%M:%S%.f", &text);
     match parsed {
         Ok(time) => object_result(object(*TIME_TYPE_ID, DateValue::Time(time)), "Time"),
         Err(error) => err(format!("invalid ISO time: {error}")),
@@ -501,7 +477,8 @@ pub unsafe extern "C" fn mux_datetime_time_parse(value: *const Value) -> *mut Va
 pub unsafe extern "C" fn mux_datetime_time_to_string(value: *const Value) -> *mut Value {
     match self::value(value, *TIME_TYPE_ID, "Time") {
         Ok(DateValue::Time(time)) => {
-            mux_rc_alloc(Value::String(time.format("%H:%M:%S%.f").to_string()))
+            let precision = crate::datetime::fractional_precision(time.subsec_nanosecond());
+            mux_rc_alloc(Value::String(format!("{time:.precision$}")))
         }
         _ => mux_rc_alloc(Value::String(String::new())),
     }
@@ -517,7 +494,11 @@ pub unsafe extern "C" fn mux_datetime_time_format(
         Err(error) => return err(error),
     };
     match self::value(value, *TIME_TYPE_ID, "Time") {
-        Ok(DateValue::Time(time)) => result(Ok(Value::String(time.format(&pattern).to_string()))),
+        Ok(DateValue::Time(time)) => result(
+            crate::datetime::format_pattern(&pattern, time)
+                .map(Value::String)
+                .map_err(|error| error.to_string()),
+        ),
         Ok(_) => err("expected Time value"),
         Err(error) => err(error),
     }
@@ -534,30 +515,26 @@ macro_rules! time_field {
         }
     };
 }
-time_field!(mux_datetime_time_hour, |time: &NaiveTime| i64::from(
-    time.hour()
-));
-time_field!(mux_datetime_time_minute, |time: &NaiveTime| i64::from(
+time_field!(mux_datetime_time_hour, |time: &Time| i64::from(time.hour()));
+time_field!(mux_datetime_time_minute, |time: &Time| i64::from(
     time.minute()
 ));
-time_field!(mux_datetime_time_second, |time: &NaiveTime| i64::from(
+time_field!(mux_datetime_time_second, |time: &Time| i64::from(
     time.second()
 ));
-time_field!(mux_datetime_time_nanosecond, |time: &NaiveTime| i64::from(
-    time.nanosecond()
+time_field!(mux_datetime_time_nanosecond, |time: &Time| i64::from(
+    time.subsec_nanosecond()
 ));
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_datetime_new() -> *mut Value {
-    let Some(datetime) = ChronoDateTime::from_timestamp(0, 0) else {
-        return std::ptr::null_mut();
-    };
+    let datetime = Timestamp::UNIX_EPOCH;
     object(*DATETIME_TYPE_ID, DateValue::DateTime(datetime))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_datetime_now() -> *mut Value {
-    object(*DATETIME_TYPE_ID, DateValue::DateTime(Utc::now()))
+    object(*DATETIME_TYPE_ID, DateValue::DateTime(Timestamp::now()))
 }
 
 #[unsafe(no_mangle)]
@@ -568,12 +545,12 @@ pub unsafe extern "C" fn mux_datetime_datetime_from_timestamp(
     if !(0..1_000_000_000).contains(&nanos) {
         return err("nanoseconds must be between 0 and 999999999");
     }
-    match ChronoDateTime::from_timestamp(seconds, nanos as u32) {
-        Some(dt) => object_result(
+    match Timestamp::new(seconds, nanos as i32) {
+        Ok(dt) => object_result(
             object(*DATETIME_TYPE_ID, DateValue::DateTime(dt)),
             "DateTime",
         ),
-        None => err("timestamp exceeds the supported range"),
+        Err(_) => err("timestamp exceeds the supported range"),
     }
 }
 
@@ -592,8 +569,10 @@ pub unsafe extern "C" fn mux_datetime_datetime_from_date_time(
         Ok(_) => return err("expected Time value"),
         Err(error) => return err(error),
     };
-    let naive = date.and_time(time);
-    let dt = ChronoDateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
+    let dt = match date.to_datetime(time).to_zoned(TimeZone::UTC) {
+        Ok(value) => value.timestamp(),
+        Err(error) => return err(error.to_string()),
+    };
     object_result(
         object(*DATETIME_TYPE_ID, DateValue::DateTime(dt)),
         "DateTime",
@@ -606,12 +585,9 @@ pub unsafe extern "C" fn mux_datetime_datetime_parse(value: *const Value) -> *mu
         Ok(text) => text,
         Err(error) => return err(error),
     };
-    match ChronoDateTime::parse_from_rfc3339(&text) {
+    match crate::datetime::parse_rfc3339(&text) {
         Ok(dt) => object_result(
-            object(
-                *DATETIME_TYPE_ID,
-                DateValue::DateTime(dt.with_timezone(&Utc)),
-            ),
+            object(*DATETIME_TYPE_ID, DateValue::DateTime(dt)),
             "DateTime",
         ),
         Err(error) => err(format!("invalid RFC 3339 datetime: {error}")),
@@ -631,21 +607,9 @@ pub unsafe extern "C" fn mux_datetime_datetime_parse_pattern(
         Ok(pattern) => pattern,
         Err(error) => return err(error),
     };
-    if let Ok(parsed) = ChronoDateTime::parse_from_str(&input, &pattern) {
-        return object_result(
-            object(
-                *DATETIME_TYPE_ID,
-                DateValue::DateTime(parsed.with_timezone(&Utc)),
-            ),
-            "DateTime",
-        );
-    }
-    match chrono::NaiveDateTime::parse_from_str(&input, &pattern) {
+    match crate::datetime::parse_pattern(&input, &pattern) {
         Ok(parsed) => object_result(
-            object(
-                *DATETIME_TYPE_ID,
-                DateValue::DateTime(ChronoDateTime::from_naive_utc_and_offset(parsed, Utc)),
-            ),
+            object(*DATETIME_TYPE_ID, DateValue::DateTime(parsed)),
             "DateTime",
         ),
         Err(error) => err(format!("invalid datetime for pattern: {error}")),
@@ -656,7 +620,7 @@ pub unsafe extern "C" fn mux_datetime_datetime_parse_pattern(
 pub unsafe extern "C" fn mux_datetime_datetime_to_string(value: *const Value) -> *mut Value {
     match self::value(value, *DATETIME_TYPE_ID, "DateTime") {
         Ok(DateValue::DateTime(dt)) => mux_rc_alloc(Value::String(
-            dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            crate::datetime::format_timestamp(dt, Offset::UTC),
         )),
         _ => mux_rc_alloc(Value::String(String::new())),
     }
@@ -672,9 +636,11 @@ pub unsafe extern "C" fn mux_datetime_datetime_format(
         Err(error) => return err(error),
     };
     match self::value(value, *DATETIME_TYPE_ID, "DateTime") {
-        Ok(DateValue::DateTime(datetime)) => {
-            result(Ok(Value::String(datetime.format(&pattern).to_string())))
-        }
+        Ok(DateValue::DateTime(datetime)) => result(
+            crate::datetime::format_pattern(&pattern, &datetime.to_zoned(TimeZone::UTC))
+                .map(Value::String)
+                .map_err(|error| error.to_string()),
+        ),
         Ok(_) => err("expected DateTime value"),
         Err(error) => err(error),
     }
@@ -683,7 +649,7 @@ pub unsafe extern "C" fn mux_datetime_datetime_format(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_datetime_unix_seconds(value: *const Value) -> *mut Value {
     match self::value(value, *DATETIME_TYPE_ID, "DateTime") {
-        Ok(DateValue::DateTime(dt)) => scalar(Ok(dt.timestamp())),
+        Ok(DateValue::DateTime(dt)) => scalar(Ok(crate::datetime::timestamp_seconds(dt))),
         Err(error) => err(error),
         _ => err("expected DateTime value"),
     }
@@ -703,7 +669,10 @@ pub unsafe extern "C" fn mux_datetime_datetime_unix_nanos(value: *const Value) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_datetime_date(value: *const Value) -> *mut Value {
     match self::value(value, *DATETIME_TYPE_ID, "DateTime") {
-        Ok(DateValue::DateTime(dt)) => object(*DATE_TYPE_ID, DateValue::Date(dt.date_naive())),
+        Ok(DateValue::DateTime(dt)) => object(
+            *DATE_TYPE_ID,
+            DateValue::Date(dt.to_zoned(TimeZone::UTC).date()),
+        ),
         _ => mux_rc_alloc(Value::Unit),
     }
 }
@@ -711,7 +680,10 @@ pub unsafe extern "C" fn mux_datetime_datetime_date(value: *const Value) -> *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_datetime_time(value: *const Value) -> *mut Value {
     match self::value(value, *DATETIME_TYPE_ID, "DateTime") {
-        Ok(DateValue::DateTime(dt)) => object(*TIME_TYPE_ID, DateValue::Time(dt.time())),
+        Ok(DateValue::DateTime(dt)) => object(
+            *TIME_TYPE_ID,
+            DateValue::Time(dt.to_zoned(TimeZone::UTC).time()),
+        ),
         _ => mux_rc_alloc(Value::Unit),
     }
 }
@@ -748,14 +720,15 @@ pub unsafe extern "C" fn mux_datetime_datetime_add_duration(
 }
 
 #[cfg(feature = "chrono-tz")]
-fn timezone(value: *const Value) -> Result<Tz, String> {
+fn timezone(value: *const Value) -> Result<TimeZone, String> {
     let name = text(value, "timezone")?;
-    name.parse::<Tz>()
+    jiff::tz::TimeZoneDatabase::bundled()
+        .get(&name)
         .map_err(|_| format!("unknown IANA timezone '{name}'"))
 }
 
 #[cfg(feature = "chrono-tz")]
-fn zoned_value(datetime: ChronoDateTime<Tz>) -> Result<Value, String> {
+fn zoned_value(datetime: Zoned) -> Result<Value, String> {
     let object = object(*ZONED_DATETIME_TYPE_ID, DateValue::ZonedDateTime(datetime));
     if object.is_null() {
         return Err("could not allocate ZonedDateTime".to_string());
@@ -770,7 +743,7 @@ fn zoned_value(datetime: ChronoDateTime<Tz>) -> Result<Value, String> {
 }
 
 #[cfg(feature = "chrono-tz")]
-fn optional_zoned(datetime: Option<ChronoDateTime<Tz>>) -> Result<Value, String> {
+fn optional_zoned(datetime: Option<Zoned>) -> Result<Value, String> {
     datetime
         .map(zoned_value)
         .transpose()
@@ -790,14 +763,25 @@ fn local_resolution(
         return Err("expected Time value".to_string());
     };
     let zone = timezone(zone)?;
-    let local = date.and_time(time);
-    let (earlier, later) = match zone.from_local_datetime(&local) {
-        LocalResult::Single(value) => (Some(value), None),
-        LocalResult::Ambiguous(earlier, later) => (Some(earlier), Some(later)),
-        LocalResult::None => (None, None),
+    let local = date.to_datetime(time);
+    let ambiguous = zone.to_ambiguous_zoned(local);
+    let (earlier, later) = match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } => (
+            Some(ambiguous.compatible().map_err(|error| error.to_string())?),
+            None,
+        ),
+        AmbiguousOffset::Fold { .. } => {
+            let earlier = ambiguous
+                .clone()
+                .earlier()
+                .map_err(|error| error.to_string())?;
+            let later = ambiguous.later().map_err(|error| error.to_string())?;
+            (Some(earlier), Some(later))
+        }
+        AmbiguousOffset::Gap { .. } => (None, None),
     };
     Ok(DateValue::LocalResolution {
-        zone,
+        zone: zone.iana_name().unwrap_or("UTC").to_string(),
         earlier,
         later,
     })
@@ -806,12 +790,9 @@ fn local_resolution(
 #[cfg(feature = "chrono-tz")]
 #[unsafe(no_mangle)]
 pub extern "C" fn mux_datetime_zoned_datetime_new() -> *mut Value {
-    let Some(utc) = ChronoDateTime::<Utc>::from_timestamp(0, 0) else {
-        return err("failed to construct Unix epoch");
-    };
     object(
         *ZONED_DATETIME_TYPE_ID,
-        DateValue::ZonedDateTime(chrono_tz::UTC.from_utc_datetime(&utc.naive_utc())),
+        DateValue::ZonedDateTime(Timestamp::UNIX_EPOCH.to_zoned(TimeZone::UTC)),
     )
 }
 
@@ -832,9 +813,9 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_from_local(
             earlier: Some(_),
             later: Some(_),
             zone,
-        }) => err(format!("ambiguous local time in {}", zone.name())),
+        }) => err(format!("ambiguous local time in {}", zone)),
         Ok(DateValue::LocalResolution { zone, .. }) => {
-            err(format!("nonexistent local time in {}", zone.name()))
+            err(format!("nonexistent local time in {}", zone))
         }
         Ok(_) => err("could not resolve local time"),
         Err(error) => err(error),
@@ -885,7 +866,7 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_from_instant(
         Err(error) => return err(error),
     };
     match datetime_from_nanos(nanos) {
-        Ok(utc) => result(zoned_value(zone.from_utc_datetime(&utc.naive_utc()))),
+        Ok(utc) => result(zoned_value(utc.to_zoned(zone))),
         Err(error) => err(error),
     }
 }
@@ -903,13 +884,13 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_parse(value: *const Value) 
     else {
         return err("zoned datetime must end with an IANA zone in brackets");
     };
-    let Ok(zone) = zone_name.parse::<Tz>() else {
+    let Ok(zone) = jiff::tz::TimeZoneDatabase::bundled().get(zone_name) else {
         return err(format!("unknown IANA timezone '{zone_name}'"));
     };
-    match ChronoDateTime::parse_from_rfc3339(rfc3339) {
+    match crate::datetime::parse_rfc3339(rfc3339) {
         Ok(parsed) => {
-            let utc = parsed.with_timezone(&Utc);
-            result(zoned_value(zone.from_utc_datetime(&utc.naive_utc())))
+            let utc = parsed;
+            result(zoned_value(utc.to_zoned(zone)))
         }
         Err(error) => err(format!("invalid RFC 3339 zoned datetime: {error}")),
     }
@@ -921,8 +902,8 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_to_string(value: *const Val
     match self::value(value, *ZONED_DATETIME_TYPE_ID, "ZonedDateTime") {
         Ok(DateValue::ZonedDateTime(value)) => mux_rc_alloc(Value::String(format!(
             "{}[{}]",
-            value.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-            value.timezone().name()
+            crate::datetime::format_timestamp(value.timestamp(), value.offset()),
+            value.time_zone().iana_name().unwrap_or("UTC")
         ))),
         _ => mux_rc_alloc(Value::String(String::new())),
     }
@@ -932,9 +913,9 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_to_string(value: *const Val
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_zoned_datetime_zone(value: *const Value) -> *mut Value {
     match self::value(value, *ZONED_DATETIME_TYPE_ID, "ZonedDateTime") {
-        Ok(DateValue::ZonedDateTime(value)) => {
-            mux_rc_alloc(Value::String(value.timezone().name().to_string()))
-        }
+        Ok(DateValue::ZonedDateTime(value)) => mux_rc_alloc(Value::String(
+            value.time_zone().iana_name().unwrap_or("UTC").to_string(),
+        )),
         _ => mux_rc_alloc(Value::String(String::new())),
     }
 }
@@ -945,9 +926,7 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_offset_seconds(
     value: *const Value,
 ) -> *mut Value {
     match self::value(value, *ZONED_DATETIME_TYPE_ID, "ZonedDateTime") {
-        Ok(DateValue::ZonedDateTime(value)) => {
-            scalar(Ok(i64::from(value.offset().fix().local_minus_utc())))
-        }
+        Ok(DateValue::ZonedDateTime(value)) => scalar(Ok(i64::from(value.offset().seconds()))),
         Err(error) => err(error),
         _ => err("expected ZonedDateTime value"),
     }
@@ -957,9 +936,7 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_offset_seconds(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_zoned_datetime_date(value: *const Value) -> *mut Value {
     match self::value(value, *ZONED_DATETIME_TYPE_ID, "ZonedDateTime") {
-        Ok(DateValue::ZonedDateTime(value)) => {
-            object(*DATE_TYPE_ID, DateValue::Date(value.date_naive()))
-        }
+        Ok(DateValue::ZonedDateTime(value)) => object(*DATE_TYPE_ID, DateValue::Date(value.date())),
         _ => mux_rc_alloc(Value::Unit),
     }
 }
@@ -977,7 +954,7 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_time(value: *const Value) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mux_datetime_zoned_datetime_instant(value: *const Value) -> *mut Value {
     match self::value(value, *ZONED_DATETIME_TYPE_ID, "ZonedDateTime") {
-        Ok(DateValue::ZonedDateTime(value)) => match unix_nanos(value.with_timezone(&Utc)) {
+        Ok(DateValue::ZonedDateTime(value)) => match unix_nanos(value.timestamp()) {
             Ok(nanos) => object_result(
                 object(*INSTANT_TYPE_ID, DateValue::Instant(nanos)),
                 "Instant",
@@ -1005,14 +982,12 @@ pub unsafe extern "C" fn mux_datetime_zoned_datetime_add_duration(
         Ok(_) => return err("expected Duration value"),
         Err(error) => return err(error),
     };
-    let seconds = nanos.div_euclid(NANOS_PER_SECOND);
-    let fraction = nanos.rem_euclid(NANOS_PER_SECOND);
-    let Ok(seconds) = i64::try_from(seconds) else {
-        return err("datetime addition exceeds the supported range");
-    };
     let next = value
-        .checked_add_signed(ChronoDuration::seconds(seconds))
-        .and_then(|value| value.checked_add_signed(ChronoDuration::nanoseconds(fraction as i64)));
+        .timestamp()
+        .as_nanosecond()
+        .checked_add(nanos)
+        .and_then(|nanos| Timestamp::from_nanosecond(nanos).ok())
+        .map(|timestamp| timestamp.to_zoned(value.time_zone().clone()));
     match next {
         Some(next) => result(zoned_value(next)),
         None => err("datetime addition exceeds the supported range"),
@@ -1308,21 +1283,31 @@ pub unsafe extern "C" fn mux_datetime_period_add_to_date(
     let (years, months, days) = period;
     let Some(total_months) = i64::from(date.year())
         .checked_mul(12)
-        .and_then(|value| value.checked_add(i64::from(date.month0())))
+        .and_then(|value| value.checked_add(i64::from(date.month() - 1)))
         .and_then(|value| value.checked_add(years.checked_mul(12)?))
         .and_then(|value| value.checked_add(months))
     else {
         return err("period month arithmetic exceeds the supported range");
     };
     let target_year = total_months.div_euclid(12);
-    let target_month = (total_months.rem_euclid(12) + 1) as u32;
-    let Ok(target_year) = i32::try_from(target_year) else {
+    let target_month = (total_months.rem_euclid(12) + 1) as i8;
+    let Ok(target_year) = i16::try_from(target_year) else {
         return err("period result year is out of range");
     };
-    let target_day = date.day().min(date_last_day(target_year, target_month));
-    let Some(shifted) = NaiveDate::from_ymd_opt(target_year, target_month, target_day)
-        .and_then(|date| date.checked_add_signed(ChronoDuration::days(days)))
-    else {
+    let shifted = Date::new(target_year, target_month, 1)
+        .and_then(|month| {
+            Date::new(
+                target_year,
+                target_month,
+                date.day().min(month.days_in_month()),
+            )
+        })
+        .and_then(|date| {
+            jiff::Span::new()
+                .try_days(days)
+                .and_then(|span| date.checked_add(span))
+        });
+    let Ok(shifted) = shifted else {
         return err("period result exceeds the supported range");
     };
     object_result(object(*DATE_TYPE_ID, DateValue::Date(shifted)), "Date")

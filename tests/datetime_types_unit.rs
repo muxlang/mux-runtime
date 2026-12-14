@@ -179,3 +179,136 @@ fn zoned_datetimes_report_dst_resolution_without_silent_choices() {
         assert!(mux_rc_dec(zone));
     }
 }
+
+#[test]
+fn datetime_preserves_negative_fractional_timestamps_and_precision() {
+    unsafe {
+        let datetime = ok_data(mux_datetime_datetime_from_timestamp(-1, 500_000_000));
+        let seconds = ok_data(mux_datetime_datetime_unix_seconds(datetime));
+        assert!(matches!(&*seconds, Value::Int(-1)));
+        let nanos = ok_data(mux_datetime_datetime_unix_nanos(datetime));
+        assert!(matches!(&*nanos, Value::Int(-500_000_000)));
+        let rendered = mux_datetime_datetime_to_string(datetime);
+        assert!(matches!(&*rendered, Value::String(value) if value == "1969-12-31T23:59:59.500Z"));
+        for value in [rendered, nanos, seconds, datetime] {
+            assert!(mux_rc_dec(value));
+        }
+    }
+}
+
+#[test]
+fn datetime_pattern_parsing_respects_offsets_and_defaults_to_utc() {
+    unsafe {
+        for (input, format) in [
+            ("2025-01-02 12:34:56", "%Y-%m-%d %H:%M:%S"),
+            ("2025-01-02 14:34:56 +0200", "%Y-%m-%d %H:%M:%S %z"),
+        ] {
+            let input = string(input);
+            let format = string(format);
+            let datetime = ok_data(mux_datetime_datetime_parse_pattern(input, format));
+            let rendered = mux_datetime_datetime_to_string(datetime);
+            assert!(matches!(&*rendered, Value::String(value) if value == "2025-01-02T12:34:56Z"));
+            for value in [rendered, datetime, format, input] {
+                assert!(mux_rc_dec(value));
+            }
+        }
+    }
+}
+
+#[test]
+fn date_arithmetic_rejects_overflow_and_clamps_calendar_months() {
+    unsafe {
+        let date = ok_data(mux_datetime_date_from_parts(2024, 1, 31));
+        let period = ok_data(mux_datetime_period_from_parts(0, 1, 0));
+        let shifted = ok_data(mux_datetime_period_add_to_date(period, date));
+        assert_eq!(mux_datetime_date_month(shifted), 2);
+        assert_eq!(mux_datetime_date_day(shifted), 29);
+        let overflow = mux_datetime_date_add_days(date, i64::MAX);
+        assert!(!mux_result_is_ok(overflow));
+        for value in [overflow, shifted, period, date] {
+            assert!(mux_rc_dec(value));
+        }
+    }
+}
+
+#[cfg(feature = "chrono-tz")]
+#[test]
+fn zoned_datetime_rendering_preserves_utc_and_fractional_precision() {
+    unsafe {
+        for input in [
+            "1970-01-01T00:00:00Z[UTC]",
+            "2024-01-15T12:00:00.500-05:00[America/New_York]",
+        ] {
+            let source = string(input);
+            let parsed = ok_data(mux_datetime_zoned_datetime_parse(source));
+            let rendered = mux_datetime_zoned_datetime_to_string(parsed);
+            assert!(matches!(&*rendered, Value::String(value) if value == input));
+            for value in [rendered, parsed, source] {
+                assert!(mux_rc_dec(value));
+            }
+        }
+    }
+}
+
+#[test]
+fn time_rendering_keeps_millisecond_microsecond_and_nanosecond_precision() {
+    unsafe {
+        for (nanos, expected) in [
+            (0, "12:00:00"),
+            (100_000_000, "12:00:00.100"),
+            (100_100_000, "12:00:00.100100"),
+            (100_100_001, "12:00:00.100100001"),
+        ] {
+            let time = ok_data(mux_datetime_time_from_parts(12, 0, 0, nanos));
+            let rendered = mux_datetime_time_to_string(time);
+            assert!(matches!(&*rendered, Value::String(value) if value == expected));
+            assert!(mux_rc_dec(rendered));
+            assert!(mux_rc_dec(time));
+        }
+    }
+}
+
+#[test]
+fn date_roundtrips_negative_years() {
+    unsafe {
+        for year in [-9999, -1, 0, 2024, 9999] {
+            let date = ok_data(mux_datetime_date_from_parts(year, 1, 2));
+            let rendered = mux_datetime_date_to_string(date);
+            let parsed = ok_data(mux_datetime_date_parse(rendered));
+            assert_eq!(mux_datetime_date_year(parsed), year);
+            assert_eq!(mux_datetime_date_month(parsed), 1);
+            assert_eq!(mux_datetime_date_day(parsed), 2);
+            for value in [parsed, rendered, date] {
+                assert!(mux_rc_dec(value));
+            }
+        }
+    }
+}
+
+#[test]
+fn datetime_formatting_preserves_utc_and_composite_directives() {
+    unsafe {
+        let source = string("2025-01-02T12:34:56.100Z");
+        let datetime = ok_data(mux_datetime_datetime_parse(source));
+        for (pattern, expected) in [
+            ("%Z", "UTC"),
+            ("%+", "2025-01-02T12:34:56.100+00:00"),
+            ("%f", "100000000"),
+            ("%.f", ".100"),
+            ("%%+", "%+"),
+        ] {
+            let pattern = string(pattern);
+            let formatted = ok_data(mux_datetime_datetime_format(datetime, pattern));
+            assert!(matches!(&*formatted, Value::String(value) if value == expected));
+            assert!(mux_rc_dec(formatted));
+            assert!(mux_rc_dec(pattern));
+        }
+        let pattern = string("%+");
+        let parsed = ok_data(mux_datetime_datetime_parse_pattern(source, pattern));
+        let rendered = mux_datetime_datetime_to_string(parsed);
+        assert!(matches!(&*rendered, Value::String(value) if value == "2025-01-02T12:34:56.100Z"));
+        for value in [rendered, parsed, pattern, datetime, source] {
+            assert!(mux_rc_dec(value));
+        }
+    }
+}

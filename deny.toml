@@ -2,25 +2,7 @@
 version = 2
 unmaintained = "all"
 yanked = "deny"
-# mysql 28.0.0 constrains lru to ^0.16.3; the upstream panic-safety fix is
-# released only in lru >=0.18.2. cargo-deny 0.20's current advisory database
-# reports no actionable advisory for the resolved graph. Revisit this pin when
-# mysql publishes a compatible release; do not weaken this gate with an ignore.
-ignore = [
-  # No compatible upgrade is currently available through tiberius.
-  "RUSTSEC-2025-0134",
-  "RUSTSEC-2026-0037",
-  "RUSTSEC-2026-0044",
-  "RUSTSEC-2026-0045",
-  "RUSTSEC-2026-0046",
-  "RUSTSEC-2026-0047",
-  "RUSTSEC-2026-0048",
-  "RUSTSEC-2026-0098",
-  "RUSTSEC-2026-0099",
-  "RUSTSEC-2026-0104",
-  "RUSTSEC-2026-0185",
-  "RUSTSEC-2026-0258",
-]
+ignore = []
 
 [licenses]
 allow = [
