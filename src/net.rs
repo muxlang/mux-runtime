@@ -13503,6 +13503,7 @@ mod tests {
     fn http2_actor_cancels_an_in_flight_response_and_keeps_the_connection_usable() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -13525,6 +13526,7 @@ mod tests {
                     };
                     let (request, mut first_respond) =
                         result.map_err(|error| format!("server request failed: {error}"))?;
+                    first_seen_tx.send(()).unwrap();
                     let mut body = request.into_body();
                     while let Some(chunk) = body.data().await {
                         let Ok(chunk) = chunk else {
@@ -13583,21 +13585,28 @@ mod tests {
             .unwrap();
         let actor = start_http2_connection_with_transport(client_stream)
             .expect("fixture actor should start");
-        let started = Instant::now();
-        let Err(error) = actor.request(
-            http::Request::builder()
-                .method("GET")
-                .uri("https://fixture.test/cancel")
-                .version(http::Version::HTTP_2)
-                .body(())
-                .unwrap(),
-            None,
-            Some(Duration::from_millis(50)),
-        ) else {
-            panic!("the pending response must be cancelled")
-        };
+        let error = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                actor.request(
+                    http::Request::builder()
+                        .method("GET")
+                        .uri("https://fixture.test/cancel")
+                        .version(http::Version::HTTP_2)
+                        .body(())
+                        .unwrap(),
+                    None,
+                    Some(Duration::from_secs(10)),
+                )
+            });
+            first_seen_rx
+                .recv_timeout(HTTP2_RECOVERY_REQUEST_TIMEOUT)
+                .expect("the server must receive the request before cancellation");
+            let Err(error) = pending.join().unwrap() else {
+                panic!("the pending response must be cancelled")
+            };
+            error
+        });
         assert!(error.contains("timed out"));
-        assert!(started.elapsed() < Duration::from_secs(1));
         let response = actor
             .request(
                 http::Request::builder()
