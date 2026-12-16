@@ -122,3 +122,42 @@ fn http_date_roundtrip_accepts_standard_forms() {
     let invalid = CString::new("not-a-date").unwrap();
     assert_err(unsafe { mux_datetime_parse_http_date(invalid.as_ptr()) });
 }
+
+#[test]
+fn invalid_format_patterns_return_errors() {
+    let pattern = CString::new("%").unwrap();
+    assert_err(unsafe { mux_datetime_format(EPOCH, pattern.as_ptr()) });
+}
+
+#[test]
+fn negative_fractional_rfc3339_timestamps_use_floor_seconds() {
+    let input = CString::new("1969-12-31T23:59:59.500Z").unwrap();
+    assert_eq!(
+        ok_int(unsafe { mux_datetime_parse_timestamp(input.as_ptr()) }),
+        -1
+    );
+}
+
+#[test]
+fn timestamp_parser_rejects_non_rfc3339_extensions_and_leap_seconds() {
+    for input in [
+        "20250102T12:34:56Z",
+        "2025-01-02T12:34:56Z[America/New_York]",
+        "2025-01-02T12:34Z",
+        "2025-01-02T12:34:56,5Z",
+        "2025-01-02T12:34:56+02:00:30",
+        "2016-12-31T23:59:60Z",
+    ] {
+        let input = CString::new(input).unwrap();
+        assert_err(unsafe { mux_datetime_parse_timestamp(input.as_ptr()) });
+    }
+}
+
+#[test]
+fn http_date_accepts_the_standard_asctime_form_without_gmt() {
+    let input = CString::new("Sun Nov  6 08:49:37 1994").unwrap();
+    assert_eq!(
+        ok_int(unsafe { mux_datetime_parse_http_date(input.as_ptr()) }),
+        784_111_777
+    );
+}

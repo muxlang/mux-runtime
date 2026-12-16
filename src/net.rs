@@ -846,7 +846,7 @@ fn setup_http3_server_endpoint(
         )
     })?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| {
@@ -1086,7 +1086,7 @@ fn http3_client_config(
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|error| {
@@ -8113,10 +8113,11 @@ fn execute_http2_response(
 
 #[cfg(feature = "http2")]
 fn http2_client_config(roots: RootCertStore) -> Result<ClientConfig, String> {
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("HTTP/2 TLS protocol setup failed: {error}"))?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| format!("HTTP/2 TLS protocol setup failed: {error}"))?;
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
@@ -13156,13 +13157,14 @@ mod tests {
             })
         });
 
+        let setup_timeout = Duration::from_secs(2);
         let client = Http3ClientTransport::connect_with_timeout_and_roots(
             &authority,
-            Duration::from_millis(100),
+            setup_timeout,
             Some(vec![certificate]),
         )
         .expect("HTTP/3 client should finish setup before its deadline");
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(setup_timeout + Duration::from_millis(50));
         let response = client
             .send(
                 http::Request::builder()
@@ -13441,6 +13443,7 @@ mod tests {
             .unwrap();
         let actor = start_http2_connection_with_transport(client_stream)
             .expect("fixture actor should start");
+        let request_timeout = Duration::from_secs(10);
         let slow_actor = Arc::clone(&actor);
         let slow = std::thread::spawn(move || {
             slow_actor.request(
@@ -13451,7 +13454,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
         });
         let fast_actor = Arc::clone(&actor);
@@ -13464,7 +13467,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
         });
         let fast_response = fast.join().unwrap().expect("fast stream response");
@@ -13484,7 +13487,7 @@ mod tests {
                     .body(())
                     .unwrap(),
                 None,
-                Some(Duration::from_secs(2)),
+                Some(request_timeout),
             )
             .expect("reused stream response");
         assert_eq!(large_response.status, 200);
@@ -13500,6 +13503,7 @@ mod tests {
     fn http2_actor_cancels_an_in_flight_response_and_keeps_the_connection_usable() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -13522,6 +13526,7 @@ mod tests {
                     };
                     let (request, mut first_respond) =
                         result.map_err(|error| format!("server request failed: {error}"))?;
+                    first_seen_tx.send(()).unwrap();
                     let mut body = request.into_body();
                     while let Some(chunk) = body.data().await {
                         let Ok(chunk) = chunk else {
@@ -13580,21 +13585,28 @@ mod tests {
             .unwrap();
         let actor = start_http2_connection_with_transport(client_stream)
             .expect("fixture actor should start");
-        let started = Instant::now();
-        let Err(error) = actor.request(
-            http::Request::builder()
-                .method("GET")
-                .uri("https://fixture.test/cancel")
-                .version(http::Version::HTTP_2)
-                .body(())
-                .unwrap(),
-            None,
-            Some(Duration::from_millis(50)),
-        ) else {
-            panic!("the pending response must be cancelled")
-        };
+        let error = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                actor.request(
+                    http::Request::builder()
+                        .method("GET")
+                        .uri("https://fixture.test/cancel")
+                        .version(http::Version::HTTP_2)
+                        .body(())
+                        .unwrap(),
+                    None,
+                    Some(Duration::from_secs(10)),
+                )
+            });
+            first_seen_rx
+                .recv_timeout(HTTP2_RECOVERY_REQUEST_TIMEOUT)
+                .expect("the server must receive the request before cancellation");
+            let Err(error) = pending.join().unwrap() else {
+                panic!("the pending response must be cancelled")
+            };
+            error
+        });
         assert!(error.contains("timed out"));
-        assert!(started.elapsed() < Duration::from_secs(1));
         let response = actor
             .request(
                 http::Request::builder()

@@ -14,6 +14,20 @@ Changes are still recorded under a numbered heading rather than a rolling
 changes a given compiler pin actually contains, and it is what let three
 compiler PRs land with no release notes at all.
 
+## 2026-12-13
+
+### Changed
+
+- Replace unmaintained Chrono calendar and timezone dependencies with Jiff.
+  Date/time APIs retain checked constructors, UTC formatting, and explicit
+  handling of ambiguous or nonexistent local times. Calendar dates and
+  timestamps support years -9999 through 9999. ISO dates use signed six-digit
+  years before year zero. Timestamp input requires seconds and a UTC offset,
+  supports at most nine fractional digits, and rejects leap seconds.
+- Use the AWS LC TLS provider for verified TLS and QUIC connections.
+- Update Rust dependencies, including rusqlite 0.43 and fixes for the libz-sys
+  and URL advisories, and remove obsolete advisory exceptions.
+
 ## 2026-09-12
 
 ### Changed

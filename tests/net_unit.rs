@@ -306,7 +306,7 @@ mod http3_loopback_conformance {
                     let key = PrivateKeyDer::try_from(private_key)
                         .map_err(|error| format!("test key setup failed: {error}"))?;
                     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
+                        rustls::crypto::aws_lc_rs::default_provider(),
                     ))
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|error| format!("test TLS setup failed: {error}"))?

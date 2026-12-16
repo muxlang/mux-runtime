@@ -55,7 +55,8 @@ are independently built. Unknown codes received over the FFI are rendered as
   `json`, `csv`, `net`, `tls`, `http2`, `http3`, `url`, `uuid`, `crypto`, `sql`, `sync`, and
   `regex` (see `[features]` in `Cargo.toml`; `full` enables every package and
   is the default). `core` contains the feature-independent runtime, while
-  `chrono-tz` adds timezone database support to `datetime`.
+  `chrono-tz` enables the bundled IANA timezone database used by Jiff for
+  `datetime`. Calendar dates and timestamps support years -9999 through 9999.
 
 The opt-in `http3` feature provides synchronous typed client and server
 transports built on Quinn and h3. HTTPS requests try HTTP/3 first, then use the

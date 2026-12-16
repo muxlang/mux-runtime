@@ -103,13 +103,13 @@ full = ["core", "json", "csv", "net", "tls", "http3", "regex", "uuid", "crypto",
 # the compiler's full-feature parity test is unaffected. Enable it only for the
 # runtime linked into the compiler's leak-check CI leg.
 rc-leak-check = []
-chrono-tz = ["dep:chrono-tz"]
+chrono-tz = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
 ordered-float = "5.5"
 hashbrown = "0.17"
 libc = "0.2"
-chrono = "0.4"
+jiff = "0.2"
 serde_json = { version = "1.0", optional = true }
 serde = { version = "1.0", optional = true }
 indexmap = { version = "2", optional = true }
@@ -142,15 +142,14 @@ cap-std = { version = "4.0.2", optional = true }
 http = { version = "1.1", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
-quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
-rusqlite = { version = "0.41", features = ["bundled", "hooks"], optional = true }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "hooks"], optional = true }
 postgres = { version = "0.19", optional = true }
 mysql = { version = "28", optional = true }
 tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "tds73", "tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["io", "sink"], optional = true }
 rustls = { version = "0.23", optional = true }
 webpki-roots = { version = "1", optional = true }
-chrono-tz = { version = "0.10", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Kernel", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
