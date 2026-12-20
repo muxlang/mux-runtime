@@ -109,7 +109,7 @@ chrono-tz = ["jiff/tzdb-bundle-always"]
 ordered-float = "5.5"
 hashbrown = "0.17"
 libc = "0.2"
-jiff = "0.2"
+jiff = "1.1"
 serde_json = { version = "1.0", optional = true }
 serde = { version = "1.0", optional = true }
 indexmap = { version = "2", optional = true }
