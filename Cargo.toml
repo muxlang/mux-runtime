@@ -152,7 +152,7 @@ rustls = { version = "0.23", optional = true }
 webpki-roots = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Kernel", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Kernel", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 named_pipe = "0.4.1"
 
 [dev-dependencies]
